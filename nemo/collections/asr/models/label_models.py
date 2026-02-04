@@ -30,6 +30,8 @@ from sklearn.metrics import roc_curve
 from torchmetrics import Accuracy
 from tqdm import tqdm
 
+from whisper import log_mel_spectrogram
+
 from nemo.collections.asr.data.audio_to_label import (
     AudioPairToLabelDataset,
     AudioToSpeechLabelDataset,
@@ -842,3 +844,36 @@ class EncDecSpeakerLabelModel(ModelPT, ExportableEncDecModel, VerificationMixin)
         logits, embs, gt_labels = np.asarray(logits), np.asarray(embs), np.asarray(gt_labels)
 
         return embs, logits, gt_labels, trained_labels
+
+class WhisperSLRSpeakerModel(EncDecSpeakerLabelModel):
+    def __init__(self, cfg, trainer = None):
+        super().__init__(cfg, trainer)
+
+        self.log_mel_spectrogram = log_mel_spectrogram
+        self.frame_stride = 160
+
+    def forward(self, input_signal,input_signal_length=None):
+        """
+        Args:
+            input_signal : torch.Tensor, shape = (batch_size, n_mels, n_ctx)
+                the mel spectrogram of the audio
+            length : Optional[torch.Tensor], shape = (batch_size,)
+                the valid lengths of each mel spectrogram in the batch
+        """
+
+        processed_signal = self.log_mel_spectrogram(audio=input_signal, device=input_signal.device) # (b,mel,t)
+        processed_signal_len = torch.div(input_signal_length, self.frame_stride).to(torch.int)
+
+        if self.spec_augmentation is not None and self.training:
+            processed_signal = self.spec_augmentation(input_spec=processed_signal, length=processed_signal_len)
+                
+        encoder_outputs, signal_lengths = self.encoder(audios=processed_signal, length=processed_signal_len)
+        # (b, t, d)
+        decoder_outputs = self.decoder(encoder_output=encoder_outputs.transpose(1,2), length=signal_lengths) 
+
+        if isinstance(decoder_outputs, tuple):
+            logits, embs = decoder_outputs
+        else:
+            logits, embs = decoder_outputs, None
+
+        return logits, embs
