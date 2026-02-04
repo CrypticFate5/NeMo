@@ -1118,6 +1118,188 @@ class RandomSegmentPerturbation(Perturbation):
         data.subsegment(start_time=start_time, end_time=end_time)
 
 
+class NoisePaddingPerturbation(Perturbation):
+    """
+    Pads noise/music/silence to front/back/randomly on both or one of an audio segment.
+    This is done to simulate real world cases like calls where waiting is there before user starts speaking.
+    And also to let the model learn to ignore padded noise/music/silence and only focus on the content.
+    This case is not like background noise, but rather like speech in between/before/after noise/silence/music 
+    and we want the model to ignore the noise/silence/music parts.
+
+    Args:
+        manifest_path (str): Manifest file with paths to noise/music files. Can be None if only silence padding is needed.
+        max_duration_sec (float): Maximum duration in seconds to pad noise/music/silence
+        max_dur_post_pad (float): Maximum duration of audio after padding, beyond which no padding is done
+        silence_prob (float): Probability of padding with silence instead of noise (0.0 to 1.0). 
+                              Default is 0.7 (70% silence, 30% noise)
+        silence_value (float): Value to use for silence. Default is 0.0 (complete silence).
+                               Can be set to small value like 1e-6 for near-silence.
+        rng (int): Random seed. Default is None
+    """
+    def __init__(
+        self, 
+        manifest_path=None, 
+        max_duration_sec=5.0, 
+        max_dur_post_pad=30.0, 
+        silence_prob=0.7,
+        silence_value=1e-6,
+        rng=None
+    ):
+        if max_duration_sec <= 0:
+            raise ValueError("max_duration_sec should be > 0")
+        if not (0.0 <= silence_prob <= 1.0):
+            raise ValueError("silence_prob should be between 0.0 and 1.0")
+        if manifest_path is None and silence_prob < 1.0:
+            raise ValueError("manifest_path must be provided if silence_prob < 1.0 (noise padding is enabled)")
+        
+        self.modes = ['front', 'back', 'both']
+        self._max_dur_post_pad = max_dur_post_pad
+        self._max_duration_sec = max_duration_sec
+        self._silence_prob = silence_prob
+        self._silence_value = silence_value
+        self._manifest = None
+        
+        if manifest_path is not None:
+            self._manifest = collections.ASRAudioText(
+                manifest_path, parser=parsers.make_parser([]), index_by_file_id=True
+            )
+        
+        random.seed(rng) if rng else None
+
+    def read_one_audiosegment(self, target_sr):
+        """Read a random noise audio segment from the manifest."""
+        if self._manifest is None:
+            raise RuntimeError("Cannot read noise segment: manifest_path was not provided")
+        
+        audio_record = random.sample(self._manifest.data, 1)[0]
+        audio_file = audio_record.audio_file
+        offset = 0 if audio_record.offset is None else audio_record.offset
+        duration = 0 if audio_record.duration is None else audio_record.duration
+
+        return AudioSegment.from_file(audio_file, target_sr=target_sr, offset=offset, duration=duration)
+
+    def _get_silence_samples(self, num_samples, num_channels=1):
+        """Generate silence samples."""
+        if num_channels == 1:
+            return np.full((num_samples,), self._silence_value, dtype=np.float32)
+        else:
+            return np.full((num_samples, num_channels), self._silence_value, dtype=np.float32)
+
+    def _get_noise_samples(self, pad_duration, sample_rate, num_channels=1):
+        """Get noise samples for padding, handling edge cases."""
+        noise = self.read_one_audiosegment(sample_rate)
+        
+        # Edge case: noise segment is empty
+        if noise.num_samples == 0:
+            logging.warning("Empty noise segment, falling back to silence padding.")
+            return self._get_silence_samples(int(pad_duration * sample_rate), num_channels)
+        
+        # Edge case: channel mismatch - fall back to silence
+        if num_channels > 1 and noise.num_channels != num_channels:
+            logging.warning(
+                f"Channel mismatch: data has {num_channels} channels, noise has {noise.num_channels}. "
+                "Falling back to silence padding."
+            )
+            return self._get_silence_samples(int(pad_duration * sample_rate), num_channels)
+        
+        # Pad noise if it's shorter than required duration
+        if noise.duration < pad_duration:
+            pad_size = int((pad_duration - noise.duration) * sample_rate)
+            noise.pad(pad_size=pad_size)
+        
+        return noise._samples
+
+    def perturb(self, data: AudioSegment):
+        # Edge case: if data is empty or very short
+        if data.num_samples == 0:
+            logging.warning("Empty audio segment, skipping noise/silence padding.")
+            return
+        
+        # Check if data duration is already at or beyond max_dur_post_pad
+        if data.duration >= self._max_dur_post_pad:
+            return  # no padding if data duration is already more than max_dur_post_pad
+        
+        # Calculate maximum allowed padding duration to not exceed max_dur_post_pad
+        max_allowed_pad_duration = self._max_dur_post_pad - data.duration
+        
+        # Limit pad_duration to both max_duration_sec and max_allowed_pad_duration
+        pad_duration = random.uniform(0.0, min(self._max_duration_sec, max_allowed_pad_duration))
+        
+        # Edge case: pad_duration is too small
+        if pad_duration < 0.001:  # Less than 1ms
+            return
+        
+        mode = random.choice(self.modes)
+        
+        # Decide whether to use silence or noise based on silence_prob
+        use_silence = random.random() < self._silence_prob
+        
+        # Get padding samples (either silence or noise)
+        pad_samples_needed = int(pad_duration * data.sample_rate)
+        
+        if use_silence:
+            # Generate silence samples
+            pad_source_samples = self._get_silence_samples(pad_samples_needed, data.num_channels)
+        else:
+            # Get noise samples
+            pad_source_samples = self._get_noise_samples(pad_duration, data.sample_rate, data.num_channels)
+
+        if mode == 'front':
+            # Use sample-based indexing to avoid floating point issues
+            if len(pad_source_samples) >= pad_samples_needed:
+                start_sample = max(0, len(pad_source_samples) - pad_samples_needed)
+                noise_samples = pad_source_samples[start_sample:]
+            else:
+                noise_samples = pad_source_samples
+            new_samples = np.concatenate((noise_samples, data._samples), axis=0)
+            data._samples = new_samples
+            
+        elif mode == 'back':
+            # Use sample-based indexing to avoid floating point issues
+            end_sample = min(len(pad_source_samples), pad_samples_needed)
+            noise_samples = pad_source_samples[:end_sample]
+            new_samples = np.concatenate((data._samples, noise_samples), axis=0)
+            data._samples = new_samples
+            
+        else:  # both
+            front_pad_duration = random.uniform(0.0, pad_duration)
+            back_pad_duration = pad_duration - front_pad_duration
+            
+            # Use sample-based indexing for both front and back
+            total_pad_samples = int(pad_duration * data.sample_rate)
+            front_pad_samples = int(front_pad_duration * data.sample_rate)
+            back_pad_samples = total_pad_samples - front_pad_samples
+            
+            # Ensure we don't exceed source boundaries
+            total_pad_samples = min(total_pad_samples, len(pad_source_samples))
+            front_pad_samples = min(front_pad_samples, total_pad_samples)
+            back_pad_samples = total_pad_samples - front_pad_samples
+            
+            front_noise_samples = pad_source_samples[:front_pad_samples]
+            back_noise_samples = pad_source_samples[front_pad_samples:front_pad_samples + back_pad_samples]
+            
+            new_samples = np.concatenate((front_noise_samples, data._samples, back_noise_samples), axis=0)
+            data._samples = new_samples
+
+class GaussianPitchShiftPerturbation(Perturbation):
+    def __init__(self, sr: int, sigma_p: float):
+        """
+        Gaussian Pitch Shift Augmentation.
+        
+        Args:
+            sr (int): Sampling rate of the audio.
+            sigma_p (float): Standard deviation for the Gaussian distribution.
+        """
+        self.sr = sr
+        self.sigma_p = sigma_p
+
+    def perturb(self, data):
+        # Sample the pitch shift factor from a Gaussian distribution
+        f = np.random.normal(loc=0, scale=self.sigma_p)
+        
+        # Apply pitch shift
+        data._samples = librosa.effects.pitch_shift(data._samples, sr=self.sr, n_steps=f)
+
 perturbation_types = {
     "speed": SpeedPerturbation,
     "time_stretch": TimeStretchPerturbation,
@@ -1131,6 +1313,8 @@ perturbation_types = {
     "rir_noise_aug": RirAndNoisePerturbation,
     "transcode_aug": TranscodePerturbation,
     "random_segment": RandomSegmentPerturbation,
+    "noise_padding": NoisePaddingPerturbation,
+    "gaussian_pitch_shift": GaussianPitchShiftPerturbation,
 }
 
 
