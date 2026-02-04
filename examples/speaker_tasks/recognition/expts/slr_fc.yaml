@@ -1,0 +1,252 @@
+name: &name "slr_fc-multi_lang-40" # 38 repeat pad
+sample_rate: &sample_rate 16000
+
+model:
+  train_ds:
+    manifest_filepath: /14td2/satheesh-4986/satya/data/slr_filter/filtered_data_lang/v46_lang/filtered_data/cleaned_manifest.json
+    sample_rate: *sample_rate
+    labels: null
+    max_duration: 30.0
+    min_duration: 2.0
+    batch_size: 108
+    shuffle: True
+    is_tarred: False
+    tarred_audio_filepaths: null
+    tarred_shard_strategy: "scatter"
+    num_workers: 18
+    pin_memory: True
+    persistent_workers: True
+    prefetch_factor: 4
+    channel_selector: "average"
+    trim: True # provides additional impr on audios contains lots of silence
+    # drop_last: True
+
+    augmentor:
+      gaussian_pitch_shift:
+        prob: 0.35
+        sr: 16000
+        sigma_p: 1.5  # Moderate pitch variation
+
+      noise_padding:
+        manifest_path: /14td1/satheesh-4986/satheesh/data/noise/noise_manifest.json
+        max_duration_sec: 6.0
+        max_dur_post_pad: 29.0
+        prob: 0.55
+        silence_prob: 0.35
+
+      # Background noise with SNR control (for single-source or uniform datasets)
+      noise:
+        manifest_path: /14td1/satheesh-4986/satheesh/data/noise/noise_manifest.json
+        prob: 0.35
+        min_snr_db: 5
+        max_snr_db: 15
+
+      # # Noise with normalization (better for multi-source datasets with varying levels)
+      noise_norm:
+        manifest_path: /14td1/satheesh-4986/satheesh/data/noise/noise_manifest.json
+        prob: 0.45
+        min_snr_db: 10
+        max_snr_db: 50
+        norm_to_db: -25.0
+        epsilon: 0.01
+
+      # Room Impulse Response (acoustic environments)
+      impulse:
+        manifest_path: /14td1/satheesh-4986/satheesh/data/noise/processed/rir.json
+        prob: 0.55
+
+      # Speed perturbation (changes pitch too)
+      speed:
+        prob: 0.35
+        sr: *sample_rate
+        resample_type: 'kaiser_fast'
+        min_speed_rate: 0.95
+        max_speed_rate: 1.05
+
+      # Time stretch (preserves pitch, simulates speaking rate variation)
+      # feels like this aug might cause stalls as it incr the length of the audio
+      time_stretch:
+        prob: 0.35
+        min_speed_rate: 0.95
+        max_speed_rate: 1.05
+        n_fft: 512
+
+      # Volume/Gain perturbation (recording level variations)
+      gain:
+        prob: 0.55
+        min_gain_dbfs: -15.0
+        max_gain_dbfs: 15.0
+
+      # Time shifting (temporal alignment robustness)
+      shift:
+        prob: 0.4
+        min_shift_ms: -5.0
+        max_shift_ms: 5.0
+
+      # White/Gaussian noise (different from background noise)
+      white_noise:
+        prob: 0.4
+        min_level: -30
+        max_level: -10
+  
+  validation_ds:
+    manifest_filepath: /14td2/satheesh-4986/satya/data/slr_filter/filtered_data_lang/v28_lang/dev_manifest.json
+    sample_rate: *sample_rate
+    labels: null
+    batch_size: 100
+    shuffle: False
+    num_workers: 16
+    max_duration: 30.0
+    min_duration: 2.0
+    prefetch_factor: 2
+    pin_memory: True
+
+  test_ds:
+    manifest_filepath: /14td2/satheesh-4986/satya/data/slr_filter/filtered_data_lang/cleaned_test_set4/test_manifest.json
+    sample_rate: *sample_rate
+    labels: null
+    batch_size: 64
+    shuffle: False
+    num_workers: 8
+    max_duration: 30.0
+    min_duration: 2.0
+
+  preprocessor:
+    _target_: nemo.collections.asr.modules.AudioToMelSpectrogramPreprocessor
+    sample_rate: *sample_rate
+    normalize: "per_feature"
+    window_size: 0.025
+    window_stride: 0.01
+    window: "hann"
+    features: 80
+    n_fft: 512
+    log: true
+    frame_splicing: 1
+    dither: 0.00001
+    pad_to: 0 # changing this from 16 to 0 
+    pad_value: 0.0
+  
+  spec_augment:
+    _target_: nemo.collections.asr.modules.SpectrogramAugmentation
+    freq_masks: 2
+    freq_width: 27
+    time_masks: 13
+    time_width: 0.05
+    
+  encoder:
+    _target_: nemo.collections.asr.modules.ConformerEncoder
+    feat_in: ${model.preprocessor.features}
+    feat_out: -1 # you may set it if you need different output size other than the default d_model
+    n_layers: 9
+    d_model: 512
+
+    # Sub-sampling params
+    subsampling: dw_striding # vggnet, striding, stacking or stacking_norm, dw_striding
+    subsampling_factor: 8 # must be power of 2 for striding and vggnet
+    subsampling_conv_channels: 256 # -1 sets it to d_model
+    causal_downsampling: false
+
+    # Feed forward module's params
+    ff_expansion_factor: 4
+
+    # Multi-headed Attention Module's params
+    self_attention_model: rel_pos # rel_pos or abs_pos
+    n_heads: 8 # may need to be lower for smaller d_models
+    # [left, right] specifies the number of steps to be seen from left and right of each step in self-attention
+    att_context_size: [-1, -1] # -1 means unlimited context
+    att_context_style: regular # regular or chunked_limited
+    xscaling: true # scales up the input embeddings by sqrt(d_model)
+    untie_biases: true # unties the biases of the TransformerXL layers
+    pos_emb_max_len: 5000
+
+    # Convolution module's params
+    conv_kernel_size: 9
+    conv_norm_type: 'batch_norm' # batch_norm or layer_norm or groupnormN (N specifies the number of groups)
+    # conv_context_size can be"causal" or a list of two integers while conv_context_size[0]+conv_context_size[1]+1==conv_kernel_size
+    # null means [(kernel_size-1)//2, (kernel_size-1)//2], and 'causal' means [(kernel_size-1), 0]
+    conv_context_size: null
+
+    ### regularization
+    dropout: 0.1 # The dropout used in most of the Conformer Modules
+    dropout_pre_encoder: 0.1 # The dropout used before the encoder
+    dropout_emb: 0.0 # The dropout used for embeddings
+    dropout_att: 0.1 # The dropout for multi-headed attention modules
+
+    # set to non-zero to enable stochastic depth
+    stochastic_depth_drop_prob: 0.0
+    stochastic_depth_mode: linear  # linear or uniform
+    stochastic_depth_start_layer: 1
+
+  decoder:
+    _target_: nemo.collections.asr.modules.SpeakerDecoder
+    feat_in: 512
+    num_classes: 19
+    # pool_mode: 'attention' # 'xvector'
+    pool_mode: 'xvector'
+    emb_sizes: 512
+
+  loss:
+    _target_: nemo.collections.common.losses.cross_entropy.CrossEntropyLoss
+    weight: auto # could be 'auto' or 1D tensor or null
+    # added label smoothing /nemo/collections/common/losses/cross_entropy.py of 0.1
+    # weight: [1,1,1,1.2,1.2,1,1,1,1,1,1,1,1,1,0.8,0.8,1,1,1]
+    # weight: [1.1289, 0.7966, 0.9854, 0.8675, 1.0414, 0.9660, 1.1851, 0.6386, 1.2934,0.9530, 1.0360, 0.9275, 1.2011, 0.9089, 2.5068, 1.2264, 0.9995, 0.8507,0.9114]
+
+  # loss:
+  #   _target_: nemo.collections.asr.losses.angularloss.AngularSoftmaxLoss
+  #   scale: 30.0
+  #   margin: 0.33
+
+  optim:  
+    name: adamw
+    lr: 1e-4
+    betas: [0.9, 0.98]
+    weight_decay: 0.001 # since we're already using heavy spec aug, we can reduce this maybe
+
+    # # scheduler setup
+    sched:
+      name: SquareAnnealing
+      # warmup_ratio: 0.05
+      min_lr: 5e-7
+
+trainer:
+  devices: -1
+  max_epochs: 4
+  # accumulate_grad_batches: 2 # commenting it out to see if this helps with stability of batch norm # keeping it like th
+  max_steps: -1 # computed at runtime if not set
+  num_nodes: 1
+  accelerator: gpu
+  strategy: auto
+  precision: bf16-mixed
+  enable_checkpointing: False
+  logger: False
+  log_every_n_steps: 1  # Interval of logging.
+  val_check_interval: 0.2  # Set to 0.25 to check 4 times per epoch, or an int for number of iterations
+  gradient_clip_val: 1.0
+  sync_batchnorm: true
+
+exp_manager:
+  exp_dir: /14td2/satheesh-4986/satya/expts/slr_fc-multi_lang-40
+  name: *name
+  create_tensorboard_logger: True
+  create_checkpoint_callback: True
+  checkpoint_callback_params:
+    monitor: "val_loss"
+    mode: "min"
+    save_top_k: 30 # since top k saving is causing probs and stalling, setting it high to avoid that
+    save_best_model: False # this has made possible that im not getting nccl error as of now
+    always_save_nemo: False
+    save_last: False  # To avoid some race condn errors
+  create_neptune_logger: True
+  neptune_logger_kwargs:
+    name: slr_fc-multi_lang-40
+    project: speech-team/slr-satya
+    log_model_checkpoints: False
+    prefix: "" 
+    # with_id: "SLRSAT-92"
+  create_mlflow_logger: False
+  mlflow_logger_kwargs:
+      experiment_name: slr_fc-multi_lang-27
+      save_dir: null # Set to null or remove when using remote logging
+      prefix: ''
+      artifact_location: null
