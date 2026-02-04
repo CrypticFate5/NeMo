@@ -3,26 +3,26 @@ sample_rate: &sample_rate 16000
 
 model:
   train_ds:
-    manifest_filepath: ???
+    manifest_filepath: /14td2/satheesh-4986/satya/data/slr_filter/filtered_data/sample_data/train_manifest.json
     sample_rate: 16000
     labels: null
-    batch_size: 128
+    batch_size: 16
     shuffle: True
     is_tarred: False
     tarred_audio_filepaths: null
     tarred_shard_strategy: "scatter"
-    num_workers: 16
+    num_workers: 4
 
     augmentor:
-      noise:
-        manifest_path: null
-        prob: 0.8
-        min_snr_db: 0
-        max_snr_db: 15
+      # noise:
+      #   manifest_path: null
+      #   prob: 0.8
+      #   min_snr_db: 0
+      #   max_snr_db: 15
 
-      impulse:
-        manifest_path: null
-        prob: 0.5
+      # impulse:
+      #   manifest_path: null
+      #   prob: 0.5
 
       speed:
         prob: 0.5
@@ -32,15 +32,15 @@ model:
         max_speed_rate: 1.05
 
   validation_ds:
-    manifest_filepath: ???
+    manifest_filepath: /14td2/satheesh-4986/satya/data/slr_filter/filtered_data/sample_data/dev_manifest.json
     sample_rate: 16000
     labels: null
-    batch_size: 128
+    batch_size: 16
     shuffle: False
-    num_workers: 16
+    num_workers: 4
 
   test_ds:
-    manifest_filepath: null
+    manifest_filepath: /14td2/satheesh-4986/satya/data/slr_filter/filtered_data/sample_data/test_manifest.json
     sample_rate: 16000
     labels: null
     batch_size: 128
@@ -140,7 +140,7 @@ model:
   decoder:
     _target_: nemo.collections.asr.modules.SpeakerDecoder
     feat_in: *enc_feat_out
-    num_classes: 107
+    num_classes: 5
     pool_mode: 'xvector' # 'attention'
     emb_sizes: 512
 
@@ -160,8 +160,8 @@ model:
       min_lr: 0.0001
 
 trainer:
-  devices: 2 # number of gpus (original titanet-large was trained on 4 nodes with 8 gpus each)
-  max_epochs: 40
+  devices: 1 # number of gpus (original titanet-large was trained on 4 nodes with 8 gpus each)
+  max_epochs: 3
   max_steps: -1 # computed at runtime if not set
   num_nodes: 1
   accelerator: gpu
@@ -176,12 +176,12 @@ trainer:
 exp_manager:
   exp_dir: null
   name: *name
-  create_tensorboard_logger: False
+  create_tensorboard_logger: True
   create_checkpoint_callback: True
   checkpoint_callback_params:
     save_best_model: True
     always_save_nemo: True
-  create_wandb_logger: True
+  create_wandb_logger: False
   wandb_logger_kwargs:
     name: null
     project: null

@@ -51,7 +51,7 @@ Optional: Use tarred dataset to speech up data loading.
 seed_everything(42)
 
 
-@hydra_runner(config_path="conf", config_name="SpeakerNet_verification_3x2x256.yaml")
+@hydra_runner(config_path="/14td2/satheesh-4986/satya/expts/NeMo/examples/asr/conf/lang_id/", config_name="titanet_large.yaml")
 def main(cfg):
 
     logging.info(f'Hydra config: {OmegaConf.to_yaml(cfg)}')
