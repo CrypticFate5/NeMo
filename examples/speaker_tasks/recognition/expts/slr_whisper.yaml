@@ -1,0 +1,220 @@
+name: &name slr_whisper_multi_lang_v20
+sample_rate: &sample_rate 16000
+
+model:
+  train_ds:
+    manifest_filepath: /14td2/satheesh-4986/satya/data/slr_filter/filtered_data_lang/v45_lang/cleaned_manifest.json
+    sample_rate: *sample_rate
+    labels: null
+    max_duration: 30.0
+    min_duration: 2.0
+    batch_size: 196
+    shuffle: True 
+    is_tarred: False
+    tarred_audio_filepaths: null
+    tarred_shard_strategy: "scatter"
+    num_workers: 22
+    pin_memory: True
+    persistent_workers: True
+    # drop_last: True
+    prefetch_factor: 4
+    channel_selector: "average"
+
+    augmentor:
+      gaussian_pitch_shift:
+        prob: 0.4
+        sr: 16000
+        sigma_p: 1.5  # Moderate pitch variation
+
+      noise_padding:
+        manifest_path: /14td1/satheesh-4986/satheesh/data/noise/noise_manifest.json
+        max_duration_sec: 6.0
+        max_dur_post_pad: 30.0
+        prob: 0.8
+        silence_prob: 0.5
+
+      # Background noise with SNR control (for single-source or uniform datasets)
+      noise:
+        manifest_path: /14td1/satheesh-4986/satheesh/data/noise/noise_manifest.json
+        prob: 0.35
+        min_snr_db: 5
+        max_snr_db: 20
+
+      # # Noise with normalization (better for multi-source datasets with varying levels)
+      noise_norm:
+        manifest_path: /14td1/satheesh-4986/satheesh/data/noise/noise_manifest.json
+        prob: 0.4
+        min_snr_db: 10
+        max_snr_db: 50
+        norm_to_db: -25.0
+        epsilon: 0.01
+
+      # # Room Impulse Response (acoustic environments)
+      impulse:
+        manifest_path: /14td1/satheesh-4986/satheesh/data/noise/processed/rir.json
+        prob: 0.4
+
+      # # Speed perturbation (changes pitch too)
+      # # Cannot apply this also as it changs the sample rate and hence the no of samples
+      # # speed:
+      # #   prob: 0.6
+      # #   sr: *sample_rate
+      # #   resample_type: 'kaiser_fast'
+      # #   min_speed_rate: 0.85
+      # #   max_speed_rate: 1.15
+
+      # # Time stretch (preserves pitch, simulates speaking rate variation)
+      # # CANNOT APPLY THIS WITH WHISPER AS WHISPER HAS MAX DURATION LIMIT and it CAN CAUSE ISSUES
+      # # time_stretch:
+      # #   prob: 0.6
+      # #   min_speed_rate: 0.85
+      # #   max_speed_rate: 1.15
+      # #   n_fft: 512
+
+      # Volume/Gain perturbation (recording level variations)
+      gain:
+        prob: 0.5
+        min_gain_dbfs: -15.0
+        max_gain_dbfs: 15.0
+
+      # Time shifting (temporal alignment robustness)
+      shift:
+        prob: 0.35
+        min_shift_ms: -5.0
+        max_shift_ms: 5.0
+
+      # White/Gaussian noise (different from background noise)
+      white_noise:
+        prob: 0.5
+        min_level: -30
+        max_level: -10
+  
+  validation_ds:
+    manifest_filepath: /14td2/satheesh-4986/satya/data/slr_filter/filtered_data_lang/v28_lang/dev_manifest.json
+    sample_rate: *sample_rate
+    labels: null
+    batch_size: 192
+    shuffle: False
+    num_workers: 16
+    max_duration: 30.0
+    min_duration: 2.0
+    drop_last: True
+    prefetch_factor: 2
+    pin_memory: True
+
+  test_ds:
+    manifest_filepath: /14td2/satheesh-4986/satya/data/slr_filter/filtered_data_lang/cleaned_test_set4/test_manifest.json
+    sample_rate: *sample_rate
+    labels: null
+    batch_size: 192
+    shuffle: False
+    num_workers: 16
+    max_duration: 30.0
+    min_duration: 2.0
+    drop_last: True
+    prefetch_factor: 2
+    
+  # NOTE: NOT USING THE BELOW
+  # using whisper's audio to mel spectrogram preprocessor
+  preprocessor:
+    _target_: nemo.collections.asr.modules.AudioToMelSpectrogramPreprocessor
+    sample_rate: *sample_rate
+    normalize: "per_feature"
+    window_size: 0.025
+    window_stride: 0.01
+    window: "hann"
+    features: 80
+    n_fft: 512
+    log: true
+    frame_splicing: 1
+    dither: 0.00001
+    pad_to: 16
+    pad_value: 0.0
+  
+  spec_augment:
+    _target_: nemo.collections.asr.modules.SpectrogramAugmentation
+    freq_masks: 2
+    freq_width: 27
+    time_masks: 13
+    time_width: 0.05
+    
+  encoder:
+    _target_: nemo.collections.asr.modules.WhisperEncoder
+    model_dims:
+      n_mels: 80
+      n_audio_ctx: 1500
+      n_audio_state: 384
+      n_audio_head: 6
+      n_audio_layer: 4
+
+  decoder:
+    _target_: nemo.collections.asr.modules.SpeakerDecoder
+    feat_in: 384
+    num_classes: 19
+    pool_mode: 'xvector' # 'attention'
+    emb_sizes: 384
+
+  loss:
+    _target_: nemo.collections.common.losses.cross_entropy.CrossEntropyLoss
+    # weight: auto # could be 'auto' or 1D tensor or null
+    # added label smoothing /nemo/collections/common/losses/cross_entropy.py of 0.1
+    weight: [1,1,1,1.2,1,1,1,1,1,1,1,1,1,1,0.8,0.8,1,1,1]
+
+  # loss:
+  #   _target_: nemo.collections.asr.losses.angularloss.AngularSoftmaxLoss
+  #   scale: 30.0
+  #   margin: 0.35
+
+  optim:  
+    name: adamw
+    lr: 1e-4
+    betas: [0.9, 0.98]
+    weight_decay: 0.001 # since we're already using heavy spec aug, we can reduce this maybe
+
+    # # scheduler setup
+    sched:
+      name: SquareAnnealing
+      # warmup_ratio: 0.05
+      min_lr: 5e-8
+
+trainer:
+  devices: -1
+  max_epochs: 4
+  # accumulate_grad_batches: 2 # commenting it out to see if this helps with stability of batch norm # keeping it like th
+  max_steps: -1 # computed at runtime if not set
+  num_nodes: 1
+  accelerator: gpu
+  strategy: auto
+  precision: bf16-mixed
+  enable_checkpointing: False
+  logger: False
+  log_every_n_steps: 1  # Interval of logging.  
+  val_check_interval: 0.25  # Set to 0.25 to check 4 times per epoch, or an int for number of iterations
+  gradient_clip_val: 1.0
+  sync_batchnorm: true
+
+exp_manager:
+  exp_dir: /14td2/satheesh-4986/satya/expts/slr_expts/whisper_nemo/slr_whisper_expt
+  name: *name
+  create_tensorboard_logger: True
+  create_checkpoint_callback: True
+  checkpoint_callback_params:
+    monitor: "val_loss"
+    mode: "min"
+    save_top_k: 30
+    save_best_model: False
+    always_save_nemo: False
+    save_last: False
+  create_neptune_logger: True
+  neptune_logger_kwargs:
+    name: slr_whisper_multi_lang_v20
+    project: speech-team/slr-satya
+    log_model_checkpoints: False
+    prefix: "" 
+    # with_id: "SLRSAT-83"
+  create_mlflow_logger: False
+  mlflow_logger_kwargs:
+      experiment_name: slr_whisper_sample
+      save_dir: null # Set to null or remove when using remote logging
+      prefix: ''
+      artifact_location: null
